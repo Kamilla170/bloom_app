@@ -47,6 +47,10 @@ SUBSCRIPTION_PLANS = {
     '12months': {'label': '12 месяцев', 'price': 2099, 'days': 365, 'per_month': 175},
 }
 
+# Тарифы с автопродлением. Карту сохраняем и списываем по ней только для них;
+# 3/6/12 месяцев оплачиваются один раз.
+AUTO_RENEW_PLAN_IDS = {'1month'}
+
 DISCOUNT_PLANS = {
     '1month': {'label': '1 месяц', 'price': 149, 'days': 30, 'original_price': 249},
     '3months': {'label': '3 месяца', 'price': 399, 'days': 90, 'original_price': 599},

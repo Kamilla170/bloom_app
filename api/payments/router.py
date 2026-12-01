@@ -2,6 +2,7 @@
 Эндпоинты подписки и платежей
 """
 
+import asyncio
 import logging
 from datetime import datetime, timedelta
 from typing import Optional
@@ -19,18 +20,19 @@ from api.schemas import (
     PaymentStatusResponse,
     SuccessResponse,
 )
-from config import SUBSCRIPTION_PLANS
+from config import SUBSCRIPTION_PLANS, AUTO_RENEW_PLAN_IDS
 from database import get_db
 from services.payment_service import (
     create_payment,
     handle_payment_webhook,
     cancel_auto_payment,
     get_payment_status,
+    get_renewal_state,
+    user_payment_lock,
 )
 from services.subscription_service import (
     is_pro,
     get_user_plan,
-    has_payment_in_progress,
 )
 from services.discount_service import get_active_discount, price_for_plan
 
@@ -75,17 +77,50 @@ async def create_new_payment(
     """
     Создать платёж из payment_token, полученного на клиенте через YooKassa SDK.
     """
+    # Под замком пользователя: задача автосписаний в эти же секунды не
+    # создаст платёж поверх ручного, и наоборот. Долго не ждём: задача может
+    # держать замок до ~2 минут (повторы при сбоях сети), приложение к тому
+    # времени покажет ошибку, а платёж создался бы уже после неё.
+    lock = user_payment_lock(user_id)
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=5)
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=409,
+            detail="Оплата уже проводится. Подождите пару минут и обновите экран",
+        )
+    try:
+        return await _create_payment_locked(req, user_id)
+    finally:
+        lock.release()
+
+
+async def _create_payment_locked(req: CreatePaymentRequest, user_id: int) -> CreatePaymentResponse:
     if await is_pro(user_id):
         # В льготные дни срок уже прошёл, и человек должен иметь возможность
         # оплатить сам — иначе Premium кончится, а продлить его было нельзя.
         plan = await get_user_plan(user_id)
         if not plan.get("is_grace_period"):
             raise HTTPException(status_code=400, detail="У вас уже есть подписка")
-        if await has_payment_in_progress(user_id):
-            raise HTTPException(
-                status_code=409,
-                detail="Оплата уже проводится. Подождите пару минут и обновите экран",
-            )
+
+    # Не только в льготные дни: последняя попытка автосписания могла пройти
+    # (или ещё идти), когда льгота уже кончилась и человек стал бесплатным.
+    renewal = await get_renewal_state(user_id)
+    if renewal == "renewed":
+        raise HTTPException(
+            status_code=409,
+            detail="Подписка уже продлена. Обновите экран",
+        )
+    if renewal == "in_progress":
+        raise HTTPException(
+            status_code=409,
+            detail="Оплата уже проводится. Подождите пару минут и обновите экран",
+        )
+    if renewal == "checking":
+        raise HTTPException(
+            status_code=409,
+            detail="Проверяем, прошло ли автосписание. Попробуйте оплатить позже",
+        )
 
     if not req.payment_token:
         raise HTTPException(status_code=400, detail="Не передан payment_token")
@@ -98,7 +133,7 @@ async def create_new_payment(
     discount = await get_active_discount(user_id)
     amount = price_for_plan(req.plan_id, regular, discount)
 
-    save_method = (req.plan_id == "1month")
+    save_method = req.plan_id in AUTO_RENEW_PLAN_IDS
 
     result = await create_payment(
         user_id=user_id,
@@ -132,7 +167,7 @@ async def payment_status(
     """
     Получить статус платежа. Используется фронтом для поллинга после tokenization.
     """
-    info = await get_payment_status(payment_id)
+    info = await get_payment_status(payment_id, owner_id=user_id)
     if not info:
         raise HTTPException(status_code=404, detail="Платёж не найден")
 

@@ -7,7 +7,7 @@ import pytz
 
 from config import (
     FREE_LIMITS, PRO_DURATION_DAYS, PRO_GRACE_PERIOD_DAYS, PRO_PRICE, ADMIN_USER_IDS,
-    MOSCOW_TZ,
+    MOSCOW_TZ, AUTO_RENEW_PLAN_IDS,
 )
 from services.analytics_recorder import record_subscription_event
 
@@ -68,7 +68,13 @@ async def get_user_plan(user_id: int) -> Dict:
     # админом: такие подписки задача автоплатежей пропускает
     # (get_expiring_subscriptions, granted_by_admin IS NULL). Иначе приложение
     # предупредило бы о списании, которого не будет.
-    auto_pay = bool(row['auto_pay_method_id']) and row['granted_by_admin'] is None
+    auto_pay = (
+        bool(row['auto_pay_method_id'])
+        and row['granted_by_admin'] is None
+        # Задача списывает только тарифы с автопродлением (см.
+        # get_expiring_subscriptions) — иначе приложение обещало бы списание.
+        and (row['plan_id'] is None or row['plan_id'] in AUTO_RENEW_PLAN_IDS)
+    )
 
     if expires_at and expires_at > now:
         days_left = (expires_at - now).days
@@ -383,21 +389,32 @@ async def activate_pro(user_id: int, days: int = PRO_DURATION_DAYS, amount: int 
         else:
             expires_at = now + timedelta(days=days)
 
+        # Карту оставляем только у тарифа с автопродлением. Купил человек
+        # 3/6/12 месяцев (например, в льготные дни месячного) — старую карту
+        # стираем: иначе задача автосписаний в конце срока списала бы по ней
+        # полную цену длинного тарифа, на что согласия не было.
+        # plan_id None — старые вызовы без тарифа: как раньше.
+        keep_method = plan_id is None or plan_id in AUTO_RENEW_PLAN_IDS
+
         await conn.execute("""
             INSERT INTO subscriptions (user_id, plan, expires_at, auto_pay_method_id,
                                        granted_by_admin, plan_amount, plan_days, plan_id, updated_at)
-            VALUES ($1, 'pro', $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
+            VALUES ($1, 'pro', $2, CASE WHEN $8 THEN $3 ELSE NULL END, $4, $5, $6, $7, CURRENT_TIMESTAMP)
             ON CONFLICT (user_id)
             DO UPDATE SET
                 plan = 'pro',
                 expires_at = $2,
-                auto_pay_method_id = COALESCE($3, subscriptions.auto_pay_method_id),
+                auto_pay_method_id = CASE
+                    WHEN $8 THEN COALESCE($3, subscriptions.auto_pay_method_id)
+                    ELSE NULL
+                END,
                 granted_by_admin = $4,
                 plan_amount = $5,
                 plan_days = $6,
                 plan_id = COALESCE($7, subscriptions.plan_id),
                 updated_at = CURRENT_TIMESTAMP
-        """, user_id, expires_at, payment_method_id, granted_by, amount, days, plan_id)
+        """, user_id, expires_at, payment_method_id, granted_by, amount, days, plan_id,
+            keep_method)
 
     logger.info(f"✅ PRO активирован: user_id={user_id}, plan_id={plan_id}, {amount}₽/{days}д, expires={expires_at}")
 
@@ -510,7 +527,11 @@ async def reset_all_usage_limits():
     logger.info(f"🔄 Лимиты использования сброшены, следующий сброс: {next_reset}")
 
 
-async def get_expiring_subscriptions(days_before: int = 1) -> list:
+async def get_expiring_subscriptions(
+    days_before: int = 1,
+    user_id: Optional[int] = None,
+    as_of: Optional[datetime] = None,
+) -> list:
     """
     Подписки к автосписанию: срок кончается в ближайшие [days_before] дней
     или уже кончился, но идут льготные дни (PRO_GRACE_PERIOD_DAYS).
@@ -525,9 +546,13 @@ async def get_expiring_subscriptions(days_before: int = 1) -> list:
       succeeded) с момента «конец срока − 2 дня»: ручная оплата или продление,
       по которому ещё не пришёл вебхук;
     - сегодня (по МСК) уже была попытка автосписания, с любым исходом.
+
+    user_id — перепроверить одного человека под замком перед списанием
+    (process_auto_payments): список снят в начале прогона и мог устареть.
+    as_of — от какого момента считать окно (догон после перезапуска).
     """
     db = await get_db()
-    now = datetime.now()
+    now = as_of or datetime.now()
     window_start = now - timedelta(days=PRO_GRACE_PERIOD_DAYS)
     window_end = now + timedelta(days=days_before)
     # Начало сегодняшних суток по МСК в naive UTC — так хранится created_at.
@@ -551,6 +576,10 @@ async def get_expiring_subscriptions(days_before: int = 1) -> list:
               AND s.auto_pay_method_id IS NOT NULL
               AND s.expires_at BETWEEN $1 AND $2
               AND s.granted_by_admin IS NULL
+              -- Автопродление только у месячного тарифа. NULL — подписки
+              -- до появления тарифов, тогда был только месяц.
+              AND (s.plan_id IS NULL OR s.plan_id = ANY($4::text[]))
+              AND ($5::bigint IS NULL OR s.user_id = $5)
               AND NOT EXISTS (
                   SELECT 1 FROM payments p
                   WHERE p.user_id = s.user_id
@@ -560,32 +589,10 @@ async def get_expiring_subscriptions(days_before: int = 1) -> list:
                         OR (p.is_recurring AND p.created_at >= $3)
                     )
               )
-        """, window_start, window_end, today_msk_start)
+        """, window_start, window_end, today_msk_start,
+            sorted(AUTO_RENEW_PLAN_IDS), user_id)
 
     return [dict(row) for row in rows]
-
-
-async def has_payment_in_progress(user_id: int, minutes: int = 30) -> bool:
-    """
-    Идёт ли автосписание: рекуррентный платёж за последние [minutes] минут,
-    который ещё может пройти или уже прошёл. Ручная оплата в льготные дни
-    его ждёт — иначе в 10:00 человек и задача списали бы дважды.
-    Ручные платежи не учитываем: брошенная на подтверждении банка оплата не
-    должна мешать попробовать снова.
-    """
-    db = await get_db()
-    async with db.pool.acquire() as conn:
-        # Окно считаем в самой БД: created_at проставляет она же
-        # (CURRENT_TIMESTAMP), так сравнение не зависит от пояса сервера.
-        found = await conn.fetchval("""
-            SELECT 1 FROM payments
-            WHERE user_id = $1
-              AND is_recurring
-              AND created_at >= LOCALTIMESTAMP - ($2 * INTERVAL '1 minute')
-              AND status IN ('pending', 'waiting_for_capture', 'succeeded')
-            LIMIT 1
-        """, user_id, minutes)
-    return bool(found)
 
 
 async def clear_auto_pay_method(user_id: int, method_id: Optional[str] = None) -> None:
