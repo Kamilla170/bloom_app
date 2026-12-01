@@ -40,6 +40,12 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/payments", tags=["payments"])
 
+# Машинная причина 409 для аналитики приложения: detail — текст для человека
+# и может меняться, а «подписка уже продлена» нельзя считать неудачной
+# оплатой наравне с «автосписание ещё идёт». Старые версии приложения
+# заголовок не читают.
+_CONFLICT_HEADER = "X-Payment-Conflict"
+
 
 @router.get("/plans", response_model=PlansResponse)
 async def list_plans(user_id: int = Depends(get_current_user)):
@@ -88,6 +94,7 @@ async def create_new_payment(
         raise HTTPException(
             status_code=409,
             detail="Оплата уже проводится. Подождите пару минут и обновите экран",
+            headers={_CONFLICT_HEADER: "locked"},
         )
     try:
         return await _create_payment_locked(req, user_id)
@@ -110,16 +117,19 @@ async def _create_payment_locked(req: CreatePaymentRequest, user_id: int) -> Cre
         raise HTTPException(
             status_code=409,
             detail="Подписка уже продлена. Обновите экран",
+            headers={_CONFLICT_HEADER: "renewed"},
         )
     if renewal == "in_progress":
         raise HTTPException(
             status_code=409,
             detail="Оплата уже проводится. Подождите пару минут и обновите экран",
+            headers={_CONFLICT_HEADER: "in_progress"},
         )
     if renewal == "checking":
         raise HTTPException(
             status_code=409,
             detail="Проверяем, прошло ли автосписание. Попробуйте оплатить позже",
+            headers={_CONFLICT_HEADER: "checking"},
         )
 
     if not req.payment_token:
