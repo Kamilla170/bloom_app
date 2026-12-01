@@ -6,6 +6,7 @@ from typing import Dict, List, Optional
 import logging
 
 from utils.watering_schedule import compute_next_watering_date
+from utils.time_utils import get_moscow_date
 
 logger = logging.getLogger(__name__)
 
@@ -1461,8 +1462,13 @@ class PlantDatabase:
                 previous_next_date = row['next_watering_date']
                 last_watered = row['last_watered']
                 
+                # last_watered храним как раньше — naive UTC, как остальные метки
+                # времени. А «сегодня» для дат полива — московское: контейнер живёт
+                # по UTC, и полив с 00:00 до 03:00 МСК считался бы вчерашним —
+                # следующая дата уезжала на день раньше, серия рвалась не в тот день.
+                # Журнал daily_watering_log уже ведётся по МСК (achievements.py).
                 now = datetime.now()
-                today = now.date()
+                today = get_moscow_date()
                 
                 # Расчёт серии
                 if last_watered is None or previous_next_date is None:

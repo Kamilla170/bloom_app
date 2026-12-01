@@ -37,6 +37,7 @@ from achievements import (
 )
 from api.rate_limit import limiter
 from utils.watering_schedule import validate_manual_watering_date
+from utils.time_utils import get_moscow_date
 
 logger = logging.getLogger(__name__)
 
@@ -382,9 +383,10 @@ async def update_plant(
     if not plant:
         raise HTTPException(status_code=404, detail="Растение не найдено")
 
-    # «Сегодня» берём так же, как полив (water_plant_with_streak): дата после
-    # ручной правки и дата после полива должны жить в одной системе отсчёта.
-    today = datetime.now().date()
+    # «Сегодня» берём так же, как полив (water_plant_with_streak) — по Москве:
+    # дата после ручной правки и дата после полива должны жить в одной системе
+    # отсчёта.
+    today = get_moscow_date()
 
     # Дату проверяем до любых записей: иначе запрос «имя + плохая дата»
     # переименовал бы растение и только потом вернул 400.
