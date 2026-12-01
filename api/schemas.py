@@ -266,6 +266,9 @@ class PlanInfo(BaseModel):
     auto_pay: bool = False
     is_grace_period: bool = False
     plan_id: Optional[str] = None
+    # Когда кончился прошлый Premium (для бесплатного тарифа). Старые версии
+    # приложения поле не читают.
+    last_pro_expires_at: Optional[datetime] = None
 
 
 class UsageStats(BaseModel):

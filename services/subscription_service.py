@@ -3,7 +3,12 @@ from datetime import datetime, timedelta
 from typing import Dict, Optional, Tuple
 
 from database import get_db
-from config import FREE_LIMITS, PRO_DURATION_DAYS, PRO_GRACE_PERIOD_DAYS, PRO_PRICE, ADMIN_USER_IDS
+import pytz
+
+from config import (
+    FREE_LIMITS, PRO_DURATION_DAYS, PRO_GRACE_PERIOD_DAYS, PRO_PRICE, ADMIN_USER_IDS,
+    MOSCOW_TZ,
+)
 from services.analytics_recorder import record_subscription_event
 
 logger = logging.getLogger(__name__)
@@ -51,6 +56,10 @@ async def get_user_plan(user_id: int) -> Dict:
             'days_left': None,
             'auto_pay': False,
             'plan_id': None,
+            # Когда кончился прошлый Premium: downgrade_to_free оставляет
+            # expires_at в строке. Приложение показывает по нему карточку
+            # «Premium закончился».
+            'last_pro_expires_at': row['expires_at'] if row else None,
         }
 
     now = datetime.now()
@@ -98,6 +107,7 @@ async def get_user_plan(user_id: int) -> Dict:
         'days_left': None,
         'auto_pay': False,
         'plan_id': None,
+        'last_pro_expires_at': expires_at,
     }
 
 
@@ -501,10 +511,32 @@ async def reset_all_usage_limits():
 
 
 async def get_expiring_subscriptions(days_before: int = 1) -> list:
-    """Получить подписки, истекающие через N дней (для автоплатежей)"""
+    """
+    Подписки к автосписанию: срок кончается в ближайшие [days_before] дней
+    или уже кончился, но идут льготные дни (PRO_GRACE_PERIOD_DAYS).
+
+    Льготные дни — это повторные попытки: если списание не прошло (не хватило
+    денег, банк временно отказал), задача раз в сутки пробует снова, пока
+    Premium ещё работает. Окончательные отказы (разрешение отозвано, карта
+    истекла) сюда не попадают: обработчик отмены стирает способ оплаты.
+
+    Защита от двойного списания — подписку пропускаем, если по ней:
+    - уже есть платёж в работе или успешный (pending / waiting_for_capture /
+      succeeded) с момента «конец срока − 2 дня»: ручная оплата или продление,
+      по которому ещё не пришёл вебхук;
+    - сегодня (по МСК) уже была попытка автосписания, с любым исходом.
+    """
     db = await get_db()
     now = datetime.now()
-    target_date = now + timedelta(days=days_before)
+    window_start = now - timedelta(days=PRO_GRACE_PERIOD_DAYS)
+    window_end = now + timedelta(days=days_before)
+    # Начало сегодняшних суток по МСК в naive UTC — так хранится created_at.
+    today_msk_start = (
+        datetime.now(MOSCOW_TZ)
+        .replace(hour=0, minute=0, second=0, microsecond=0)
+        .astimezone(pytz.utc)
+        .replace(tzinfo=None)
+    )
 
     await ensure_plan_columns()
 
@@ -519,6 +551,65 @@ async def get_expiring_subscriptions(days_before: int = 1) -> list:
               AND s.auto_pay_method_id IS NOT NULL
               AND s.expires_at BETWEEN $1 AND $2
               AND s.granted_by_admin IS NULL
-        """, now, target_date)
+              AND NOT EXISTS (
+                  SELECT 1 FROM payments p
+                  WHERE p.user_id = s.user_id
+                    AND p.created_at >= s.expires_at - INTERVAL '2 days'
+                    AND (
+                        p.status IN ('pending', 'waiting_for_capture', 'succeeded')
+                        OR (p.is_recurring AND p.created_at >= $3)
+                    )
+              )
+        """, window_start, window_end, today_msk_start)
 
     return [dict(row) for row in rows]
+
+
+async def has_payment_in_progress(user_id: int, minutes: int = 30) -> bool:
+    """
+    Идёт ли автосписание: рекуррентный платёж за последние [minutes] минут,
+    который ещё может пройти или уже прошёл. Ручная оплата в льготные дни
+    его ждёт — иначе в 10:00 человек и задача списали бы дважды.
+    Ручные платежи не учитываем: брошенная на подтверждении банка оплата не
+    должна мешать попробовать снова.
+    """
+    db = await get_db()
+    async with db.pool.acquire() as conn:
+        # Окно считаем в самой БД: created_at проставляет она же
+        # (CURRENT_TIMESTAMP), так сравнение не зависит от пояса сервера.
+        found = await conn.fetchval("""
+            SELECT 1 FROM payments
+            WHERE user_id = $1
+              AND is_recurring
+              AND created_at >= LOCALTIMESTAMP - ($2 * INTERVAL '1 minute')
+              AND status IN ('pending', 'waiting_for_capture', 'succeeded')
+            LIMIT 1
+        """, user_id, minutes)
+    return bool(found)
+
+
+async def clear_auto_pay_method(user_id: int, method_id: Optional[str] = None) -> None:
+    """
+    Стереть сохранённый способ оплаты после окончательного отказа банка
+    (разрешение отозвано, карта истекла и т. п.). Повторять такое списание
+    нельзя: после отзыва разрешения это прямо запрещено (п. 4.2 ст. 16.1
+    ЗоЗПП), а остальные отказы не пройдут и завтра.
+
+    method_id — способ из отменённого платежа: стираем только его, чтобы не
+    задеть новую карту, если человек успел оплатить заново.
+    """
+    db = await get_db()
+    async with db.pool.acquire() as conn:
+        if method_id:
+            await conn.execute("""
+                UPDATE subscriptions
+                SET auto_pay_method_id = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE user_id = $1 AND auto_pay_method_id = $2
+            """, user_id, method_id)
+        else:
+            await conn.execute("""
+                UPDATE subscriptions
+                SET auto_pay_method_id = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE user_id = $1
+            """, user_id)
+    logger.info(f"🔕 Способ оплаты стёрт после окончательного отказа: user_id={user_id}")
