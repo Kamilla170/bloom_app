@@ -5,8 +5,9 @@
 """
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
+import pytz
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from config import MOSCOW_TZ
@@ -124,12 +125,20 @@ async def send_watering_reminders():
         logger.error(f"❌ send_watering_reminders fatal: {e}", exc_info=True)
 
 
-async def process_auto_payments_job():
+async def process_auto_payments_job(as_of=None):
     """Раз в день — продление подписок с автоплатежом."""
     try:
+        # Догон, назначенный перед полуночью, сработал уже в другие сутки:
+        # окно от вчерашних 10:00 дало бы внеплановую ночную попытку.
+        if as_of is not None and (
+            pytz.utc.localize(as_of).astimezone(MOSCOW_TZ).date()
+            != datetime.now(MOSCOW_TZ).date()
+        ):
+            logger.info("💳 Догон автоплатежей за прошлые сутки пропущен")
+            return
         from services.payment_service import process_auto_payments
         logger.info("💳 Запуск ежедневной обработки автоплатежей")
-        await process_auto_payments()
+        await process_auto_payments(as_of=as_of)
     except Exception as e:
         logger.error(f"❌ process_auto_payments_job: {e}", exc_info=True)
 
@@ -177,12 +186,38 @@ def start_scheduler():
         max_instances=1,
         coalesce=True,
         # По умолчанию APScheduler выполняет задачу, только если опоздал не
-        # больше чем на секунду. Сервер занят или перезапускается после
-        # деплоя ровно в 10:00 — и автосписания за сутки молча не случались.
-        # Час запаса: задача догонит, двойного списания не будет (одна
-        # попытка в день — get_expiring_subscriptions).
+        # больше чем на секунду: занятый в 10:00 цикл событий — и
+        # автосписания за сутки молча не случались. Час запаса. От
+        # перезапуска процесса это не спасает (задачи в памяти) — см. догон ниже.
         misfire_grace_time=3600,
     )
+
+    # Задачи живут в памяти: перезапуск (деплой) после 10:00 МСК назначает
+    # следующий запуск на завтра, и если сегодняшний 10:00 пришёлся на
+    # простой, у кого сегодня последний льготный день, последней попытки не
+    # было бы. Догоняем разово при любом старте после 10:00 с окном отбора от
+    # сегодняшних 10:00. Если прогон в 10:00 был, повтор ничего не спишет:
+    # одна попытка в день (get_expiring_subscriptions), постоянный ключ
+    # идемпотентности и замок пользователя.
+    now_msk = datetime.now(MOSCOW_TZ)
+    if now_msk.hour >= 10:
+        today_10_utc = (
+            now_msk.replace(hour=10, minute=0, second=0, microsecond=0)
+            .astimezone(pytz.utc)
+            .replace(tzinfo=None)
+        )
+        _scheduler.add_job(
+            process_auto_payments_job,
+            trigger="date",
+            run_date=now_msk + timedelta(seconds=30),
+            kwargs={"as_of": today_10_utc},
+            id="auto_payments_catchup",
+            replace_existing=True,
+            # По умолчанию допуск — секунда: занятый цикл событий при старте
+            # и догон молча пропал бы.
+            misfire_grace_time=3600,
+        )
+        logger.info("💳 Старт после 10:00 МСК — догон автоплатежей через 30 с")
 
     # Раз в час (в :15) — выдача скидок по включённым автоправилам
     _scheduler.add_job(
