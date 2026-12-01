@@ -125,12 +125,30 @@ async def send_watering_reminders():
         logger.error(f"❌ send_watering_reminders fatal: {e}", exc_info=True)
 
 
+def _today_10_msk_utc() -> datetime:
+    """Сегодняшние 10:00 МСК в naive UTC — так в БД хранятся сроки."""
+    return (
+        datetime.now(MOSCOW_TZ)
+        .replace(hour=10, minute=0, second=0, microsecond=0)
+        .astimezone(pytz.utc)
+        .replace(tzinfo=None)
+    )
+
+
 async def process_auto_payments_job(as_of=None):
     """Раз в день — продление подписок с автоплатежом."""
     try:
+        # Окно отбора — от 10:00:00 МСК, а не от фактического старта задачи
+        # (он плавает на доли секунды и больше). Тогда день списания точно
+        # следует из срока: до 10:00:00 включительно — накануне, позже — в тот
+        # же день. По этому правилу приложение называет дату в пуше «Скоро
+        # продлим» (chargeDateMsk); срок подписки, продлённой повтором в
+        # льготный день, — 10:00 и несколько секунд.
+        if as_of is None:
+            as_of = _today_10_msk_utc()
         # Догон, назначенный перед полуночью, сработал уже в другие сутки:
         # окно от вчерашних 10:00 дало бы внеплановую ночную попытку.
-        if as_of is not None and (
+        if (
             pytz.utc.localize(as_of).astimezone(MOSCOW_TZ).date()
             != datetime.now(MOSCOW_TZ).date()
         ):
@@ -201,11 +219,7 @@ def start_scheduler():
     # идемпотентности и замок пользователя.
     now_msk = datetime.now(MOSCOW_TZ)
     if now_msk.hour >= 10:
-        today_10_utc = (
-            now_msk.replace(hour=10, minute=0, second=0, microsecond=0)
-            .astimezone(pytz.utc)
-            .replace(tzinfo=None)
-        )
+        today_10_utc = _today_10_msk_utc()
         _scheduler.add_job(
             process_auto_payments_job,
             trigger="date",
