@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Dict, Optional
 from base64 import b64encode
 
-from config import YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY, PRO_PRICE
+from config import YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY, PRO_PRICE, MOSCOW_TZ
 from services.analytics_recorder import (
     record_yookassa_webhook,
     mark_webhook_processed,
@@ -113,6 +113,34 @@ async def _release_claim(payment_id: str):
             )
     except Exception as e:
         logger.error(f"❌ Ошибка release claim {payment_id}: {e}", exc_info=True)
+
+
+# Причины отказа ЮKassa, после которых повторять автосписание бессмысленно или
+# нельзя: разрешение отозвано (повтор запрещён п. 4.2 ст. 16.1 ЗоЗПП), карта
+# истекла или заблокирована. Остальные — например insufficient_funds,
+# issuer_unavailable, general_decline — временные: повторим в льготные дни.
+# Список причин: yookassa.ru/developers/payment-acceptance/after-the-payment/declined-payments
+FINAL_DECLINE_REASONS = {
+    "permission_revoked",
+    "card_expired",
+    "invalid_card_number",
+    "invalid_csc",
+    "payment_method_restricted",
+    "fraud_suspected",
+    "country_forbidden",
+    "identification_required",
+}
+
+
+async def _handle_recurring_decline(user_id: int, payment_obj: Dict) -> None:
+    """Окончательный отказ по автосписанию — стереть способ оплаты, чтобы
+    льготные дни не пытались списать снова."""
+    reason = (payment_obj.get("cancellation_details") or {}).get("reason")
+    if reason not in FINAL_DECLINE_REASONS:
+        return
+    method_id = (payment_obj.get("payment_method") or {}).get("id")
+    from services.subscription_service import clear_auto_pay_method
+    await clear_auto_pay_method(user_id, method_id)
 
 
 async def _fetch_payment_from_yookassa(payment_id: str) -> Optional[Dict]:
@@ -397,15 +425,22 @@ async def create_recurring_payment(
     amount: int = None,
     days: int = 30,
     plan_id: str = None,
+    idempotency_key: Optional[str] = None,
 ) -> Optional[Dict]:
-    """Создать рекуррентный платёж по сохранённому методу."""
+    """
+    Создать рекуррентный платёж по сохранённому методу.
+
+    idempotency_key — постоянный для одной попытки (пользователь, срок, день):
+    если задача в тот же день запустится повторно, ЮKassa вернёт уже
+    созданный платёж, а не спишет второй раз.
+    """
     if not YOOKASSA_SHOP_ID or not YOOKASSA_SECRET_KEY:
         return None
 
     if amount is None:
         amount = PRO_PRICE
 
-    idempotency_key = str(uuid.uuid4())
+    idempotency_key = idempotency_key or str(uuid.uuid4())
 
     payload = {
         "amount": {"value": f"{amount}.00", "currency": "RUB"},
@@ -439,13 +474,20 @@ async def create_recurring_payment(
                     from database import get_db
                     db = await get_db()
                     async with db.pool.acquire() as conn:
+                        # ON CONFLICT: при повторе с тем же ключом ЮKassa вернёт
+                        # уже созданный платёж — вторую строку не пишем.
                         await conn.execute(
                             """
                             INSERT INTO payments (payment_id, user_id, amount, currency, status, description, is_recurring, plan_id, created_at)
                             VALUES ($1, $2, $3, 'RUB', $4, $5, TRUE, $6, CURRENT_TIMESTAMP)
+                            ON CONFLICT (payment_id) DO NOTHING
                             """,
                             data["id"], user_id, amount, data["status"], payload["description"], plan_id,
                         )
+
+                    # Банк может отказать сразу, ещё до вебхука.
+                    if data.get("status") == "canceled":
+                        await _handle_recurring_decline(user_id, data)
 
                     return {"payment_id": data["id"], "status": data["status"]}
                 else:
@@ -571,6 +613,16 @@ async def handle_payment_webhook(payload: dict) -> bool:
                     source="yookassa_webhook_recurring_canceled",
                     metadata={"cancellation_reason": reason, "days": days},
                 )
+                # Способ оплаты стираем только по данным, перезапрошенным у
+                # ЮKassa: эндпоинт открыт, и поддельный вебхук иначе мог бы
+                # отключить человеку автопродление.
+                verified = await _fetch_payment_from_yookassa(payment_id)
+                if (
+                    verified
+                    and verified.get("status") == "canceled"
+                    and str((verified.get("metadata") or {}).get("user_id")) == str(user_id)
+                ):
+                    await _handle_recurring_decline(user_id, verified)
                 await _notify_user_payment_failed(user_id, reason)
 
             await mark_webhook_processed(webhook_id)
@@ -627,11 +679,19 @@ async def process_auto_payments():
         if not method_id:
             continue
 
+        # Ключ одной попытки: пользователь + срок + день по МСК. Повторный
+        # запуск задачи в тот же день не создаст второй платёж.
+        expires_at = sub["expires_at"]
+        attempt_day = datetime.now(MOSCOW_TZ).strftime("%Y%m%d")
+        idempotency_key = (
+            f"renew-{user_id}-{expires_at:%Y%m%d%H%M%S}-{attempt_day}"
+        )
         result = await create_recurring_payment(
             user_id, method_id,
             amount=sub.get("plan_amount", PRO_PRICE),
             days=sub.get("plan_days", 30),
             plan_id=sub.get("plan_id"),
+            idempotency_key=idempotency_key,
         )
 
         if result:

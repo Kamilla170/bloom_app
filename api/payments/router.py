@@ -27,7 +27,11 @@ from services.payment_service import (
     cancel_auto_payment,
     get_payment_status,
 )
-from services.subscription_service import is_pro
+from services.subscription_service import (
+    is_pro,
+    get_user_plan,
+    has_payment_in_progress,
+)
 from services.discount_service import get_active_discount, price_for_plan
 
 logger = logging.getLogger(__name__)
@@ -72,7 +76,16 @@ async def create_new_payment(
     Создать платёж из payment_token, полученного на клиенте через YooKassa SDK.
     """
     if await is_pro(user_id):
-        raise HTTPException(status_code=400, detail="У вас уже есть подписка")
+        # В льготные дни срок уже прошёл, и человек должен иметь возможность
+        # оплатить сам — иначе Premium кончится, а продлить его было нельзя.
+        plan = await get_user_plan(user_id)
+        if not plan.get("is_grace_period"):
+            raise HTTPException(status_code=400, detail="У вас уже есть подписка")
+        if await has_payment_in_progress(user_id):
+            raise HTTPException(
+                status_code=409,
+                detail="Оплата уже проводится. Подождите пару минут и обновите экран",
+            )
 
     if not req.payment_token:
         raise HTTPException(status_code=400, detail="Не передан payment_token")
