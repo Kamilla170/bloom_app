@@ -18,6 +18,7 @@ from api.schemas import (
 from achievements import (
     get_analytics_data,
     get_next_achievement,
+    check_and_unlock,
     ACHIEVEMENTS_MAP,
 )
 
@@ -54,6 +55,16 @@ async def get_unseen_achievements(user_id: int = Depends(get_current_user)):
     предыдущей сессии (например если приложение закрыли до показа тоста).
     Сортировка по unlocked_at ASC, чтобы тосты показывались в естественном порядке.
     """
+    # Достижения «дни в Bloom» не привязаны ни к какому действию, поэтому раньше
+    # открывались только внутри GET /analytics. Этот запрос приложение шлёт на
+    # каждом старте, а экран «Аналитика» скоро уйдёт из нижней навигации — без
+    # проверки здесь days_7…days_365 перестали бы выдаваться. Ошибка проверки
+    # не должна ронять запрос, с которого стартует приложение.
+    try:
+        await check_and_unlock(user_id, category='days')
+    except Exception as e:
+        logger.warning(f"⚠️ Не удалось проверить days-достижения для {user_id}: {e}")
+
     db = await get_db()
     async with db.pool.acquire() as conn:
         rows = await conn.fetch("""

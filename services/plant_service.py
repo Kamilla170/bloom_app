@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from database import get_db
 from services.ai_service import extract_watering_info, format_recommendations_text
 from services.reminder_service import create_plant_reminder
-from utils.time_utils import get_moscow_now, format_days_ago
+from utils.time_utils import get_moscow_now, get_moscow_date, format_days_ago
 from config import STATE_EMOJI, STATE_NAMES
 
 logger = logging.getLogger(__name__)
@@ -79,8 +79,9 @@ async def save_analyzed_plant(user_id: int, analysis_data: dict, last_watered: d
         await db.update_plant_watering_interval(plant_id, ai_interval)
         await db.set_base_watering_interval(plant_id, ai_interval)
 
-        # Расчёт next_watering_date и last_watered
-        today = datetime.now().date()
+        # Расчёт next_watering_date и last_watered. «Сегодня» — по Москве, как
+        # при поливе (database.water_plant_with_streak).
+        today = get_moscow_date()
         next_watering_days = ai_interval
 
         if last_watered:
@@ -270,7 +271,7 @@ async def update_plant_state_from_photo(plant_id: int, user_id: int,
             elif ai_interval_valid and not interval_is_manual:
                 # Корректируем watering_interval и пересчитываем next_watering_date
                 last_watered = plant.get('last_watered')
-                today = datetime.now().date()
+                today = get_moscow_date()
                 if last_watered:
                     days_since_watered = (datetime.now() - last_watered).days
                     next_days = max(1, new_watering_interval - days_since_watered)

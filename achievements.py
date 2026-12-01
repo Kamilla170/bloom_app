@@ -118,13 +118,16 @@ async def _get_user_stats(user_id: int) -> dict | None:
         # === % здоровых: healthy + flowering + growing, без срочных поливов ===
         # Колонки needs_watering нет в plants — определяем по next_watering_date.
         # Не пора поливать = next_watering_date >= сегодня (или вообще NULL).
+        # «Сегодня» — по Москве, как в расчёте дат полива, а не CURRENT_DATE:
+        # тот берёт пояс сессии БД (UTC). Дату считаем здесь, а не в SQL через
+        # AT TIME ZONE: не все сборки Postgres знают имена поясов.
         healthy_count = await conn.fetchval("""
             SELECT COUNT(*) FROM plants
             WHERE user_id = $1
               AND (plant_type = 'regular' OR plant_type IS NULL)
               AND current_state IN ('healthy', 'flowering', 'growing')
-              AND (next_watering_date IS NULL OR next_watering_date >= CURRENT_DATE)
-        """, user_id)
+              AND (next_watering_date IS NULL OR next_watering_date >= $2)
+        """, user_id, datetime.now(MOSCOW_TZ).date())
 
         # === Уникальные пары (plant, day) — наша новая "Серия полива" ===
         unique_waterings = await conn.fetchval(
