@@ -55,6 +55,11 @@ async def get_user_plan(user_id: int) -> Dict:
 
     now = datetime.now()
     expires_at = row['expires_at']
+    # Автопродление реально только с сохранённым способом оплаты и без выдачи
+    # админом: такие подписки задача автоплатежей пропускает
+    # (get_expiring_subscriptions, granted_by_admin IS NULL). Иначе приложение
+    # предупредило бы о списании, которого не будет.
+    auto_pay = bool(row['auto_pay_method_id']) and row['granted_by_admin'] is None
 
     if expires_at and expires_at > now:
         days_left = (expires_at - now).days
@@ -63,7 +68,7 @@ async def get_user_plan(user_id: int) -> Dict:
             'expires_at': expires_at,
             'is_grace_period': False,
             'days_left': days_left,
-            'auto_pay': bool(row['auto_pay_method_id']),
+            'auto_pay': auto_pay,
             'plan_id': row['plan_id'],
         }
 
@@ -76,7 +81,7 @@ async def get_user_plan(user_id: int) -> Dict:
                 'expires_at': expires_at,
                 'is_grace_period': True,
                 'days_left': 0,
-                'auto_pay': bool(row['auto_pay_method_id']),
+                'auto_pay': auto_pay,
                 'plan_id': row['plan_id'],
             }
 
