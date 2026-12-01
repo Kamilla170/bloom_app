@@ -10,6 +10,19 @@ def get_moscow_date():
     """Получить текущую дату в Москве"""
     return get_moscow_now().date()
 
+def to_moscow_date(naive_utc):
+    """Дата по Москве для метки времени из БД.
+
+    Метки вроде plants.last_watered пишутся naive datetime.now() в контейнере,
+    который живёт по UTC. Их .date() — дата по UTC: полив в 01:00 МСК дал бы
+    вчерашний день.
+    """
+    if naive_utc is None:
+        return None
+    if naive_utc.tzinfo is None:
+        naive_utc = pytz.UTC.localize(naive_utc)
+    return naive_utc.astimezone(MOSCOW_TZ).date()
+
 def moscow_to_naive(moscow_datetime):
     """Конвертировать московское время в naive datetime"""
     if moscow_datetime.tzinfo is not None:

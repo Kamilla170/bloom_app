@@ -6,7 +6,7 @@ from typing import Dict, List, Optional
 import logging
 
 from utils.watering_schedule import compute_next_watering_date
-from utils.time_utils import get_moscow_date
+from utils.time_utils import get_moscow_date, to_moscow_date
 
 logger = logging.getLogger(__name__)
 
@@ -1203,8 +1203,12 @@ class PlantDatabase:
 
                 if interval_days is not None:
                     new_interval = interval_days
+                    # День последнего полива — по Москве, как и «сегодня»:
+                    # last_watered записан в UTC, и полив после полуночи МСК
+                    # иначе считался бы вчерашним (дата уезжала на день
+                    # раньше, чем показывает предпросмотр в приложении).
                     new_next_date = compute_next_watering_date(
-                        row['last_watered'], interval_days, today
+                        to_moscow_date(row['last_watered']), interval_days, today
                     )
 
                 if next_watering_date is not None:
