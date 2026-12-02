@@ -164,6 +164,50 @@ def extract_species_meta(raw_analysis: str) -> dict:
     return meta
 
 
+_CARD_PLACEHOLDERS = {'неизвестно', 'unknown', '-', '—', 'нет', 'n/a'}
+
+
+def extract_care_cards(raw_analysis: str) -> dict:
+    """
+    Короткие «Свет» и «Температура» для карточек на экране результата.
+    Возвращает {'light_short': str|None, 'temperature_short': str|None}.
+
+    Значение, которое не влезет в карточку или не похоже на ответ, отбрасываем
+    (None): приложение тогда карточку не покажет, а не покажет кривой текст.
+    Подробные «Свет»/«Температура» остаются в рекомендациях.
+    """
+    cards = {'light_short': None, 'temperature_short': None}
+    if not raw_analysis:
+        return cards
+
+    for line in raw_analysis.split('\n'):
+        line = line.strip()
+        if line.startswith("СВЕТ_КРАТКО:"):
+            value = line.replace("СВЕТ_КРАТКО:", "").strip()
+            # Пояснение в скобках («Полутень (восток)») отрезаем целиком —
+            # иначе на карточке осталась бы непарная скобка.
+            value = re.sub(r'\s*\(.*$', '', value).strip(' "\'«»[].')
+            if value and value.lower() not in _CARD_PLACEHOLDERS and len(value) <= 24:
+                cards['light_short'] = value[0].upper() + value[1:]
+        elif line.startswith("ТЕМПЕРАТУРА_КРАТКО:"):
+            # Типографский минус «−» → обычный, иначе «−5…+10» стало бы «5–10».
+            value = line.replace("ТЕМПЕРАТУРА_КРАТКО:", "").strip().replace('−', '-')
+            # «18-24°C», «18 °C – 24 °C», «+18…+24» → «18–24 °C». Числа только
+            # целые и целиком: «18,5–24» не разбираем (карточки не будет), а не
+            # превращаем в «5–24».
+            m = re.search(
+                r'(?<!\d)(?<!\d[.,])([+-]?\d{1,2})(?!\d|[.,]\d)\s*(?:°\s*[CС]?)?\s*'
+                r'(?:[-–—]|\.\.\.|…|до)\s*([+-]?\d{1,2})(?!\d|[.,]\d)',
+                value,
+            )
+            if m:
+                low, high = int(m.group(1)), int(m.group(2))
+                if -10 <= low < high <= 45:
+                    cards['temperature_short'] = f"{low}–{high} °C"
+
+    return cards
+
+
 def extract_watering_info(analysis_text: str) -> dict:
     """Извлечь информацию о поливе"""
     watering_info = {
@@ -442,6 +486,7 @@ async def analyze_with_openai_advanced(image_data: bytes, user_question: str = N
         state_info = extract_plant_state_from_analysis(raw_analysis)
         watering_info = extract_watering_info(raw_analysis)
         species_meta = extract_species_meta(raw_analysis)
+        care_cards = extract_care_cards(raw_analysis)
         recommendations = format_recommendations_text(raw_analysis)
 
         formatted_analysis = format_plant_analysis(raw_analysis, confidence, state_info)
@@ -459,6 +504,8 @@ async def analyze_with_openai_advanced(image_data: bytes, user_question: str = N
             "plant_name": plant_name,
             "latin_name": species_meta.get('latin_name'),
             "species_description": species_meta.get('species_description'),
+            "light_short": care_cards['light_short'],
+            "temperature_short": care_cards['temperature_short'],
             "confidence": confidence,
             "source": "openai_advanced",
             "state_info": state_info,

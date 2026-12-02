@@ -252,6 +252,8 @@ async def analyze_photo(
         temp_id=temp_id,
         photo_url=photo_url,
         recommendations=recommendations,
+        light_short=result.get("light_short"),
+        temperature_short=result.get("temperature_short"),
     )
 
 

@@ -195,6 +195,11 @@ class AnalysisResponse(BaseModel):
     temp_id: Optional[str] = None
     photo_url: Optional[str] = None
     recommendations: Optional[str] = None
+    # Короткие «Свет» и «Температура» для карточек экрана результата
+    # (например «Прямое солнце», «18–24 °C»). None — ИИ не дал годного
+    # значения, карточку приложение не показывает.
+    light_short: Optional[str] = None
+    temperature_short: Optional[str] = None
 
 
 class SavePlantRequest(BaseModel):
