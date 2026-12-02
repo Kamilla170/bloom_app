@@ -24,6 +24,17 @@ YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY")
 MOSCOW_TZ = pytz.timezone('Europe/Moscow')
 ADMIN_USER_IDS = [455263261]
 
+# Модель распознавания по фото. gpt-4o OpenAI отключает 14.01.2027 — до
+# общего перехода новую модель проверяем на своих аккаунтах: в .env на
+# сервере AI_PREVIEW_USER_IDS="id1,id2" и AI_PREVIEW_VISION_MODEL="gpt-6-luna".
+# Пусто — все на модели по умолчанию.
+VISION_MODEL_DEFAULT = "gpt-4o"
+AI_PREVIEW_USER_IDS = {
+    int(x) for x in os.getenv("AI_PREVIEW_USER_IDS", "").replace(" ", "").split(",")
+    if x.isdigit()
+}
+AI_PREVIEW_VISION_MODEL = os.getenv("AI_PREVIEW_VISION_MODEL", "").strip()
+
 # === Тестовый вход (для проверяющих ЮKassa / стора) ===
 # Вход в приложение идёт по одноразовому коду на почту, поэтому проверяющему
 # без доступа к ящику войти нечем. Переменные TEST_LOGIN_EMAIL и

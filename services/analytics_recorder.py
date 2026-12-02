@@ -31,6 +31,13 @@ MODEL_PRICES = {
     # gpt-5.1: PLACEHOLDER. Уточнить актуальные цены и поправить здесь.
     "gpt-5.1-2025-11-13": {"input": 5.00, "output": 20.00},
     "gpt-5.1": {"input": 5.00, "output": 20.00},
+
+    # Цены с developers.openai.com/api/docs/pricing на 02.12.2026 (контекст
+    # до 272K токенов). gpt-5.5 — чат; gpt-6-luna — замена gpt-4o и
+    # gpt-4o-mini, которые OpenAI отключает 14.01.2027.
+    "gpt-5.5": {"input": 5.00, "output": 30.00},
+    "gpt-5.5-2026-04-23": {"input": 5.00, "output": 30.00},
+    "gpt-6-luna": {"input": 0.10, "output": 0.50},
 }
 
 # Fallback если модели нет в словаре. Консервативная (завышенная) оценка.

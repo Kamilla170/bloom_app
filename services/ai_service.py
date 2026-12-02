@@ -5,7 +5,10 @@ import time
 import os
 from openai import AsyncOpenAI
 
-from config import OPENAI_API_KEY, PLANT_IDENTIFICATION_PROMPT, LEGACY_STATE_MAPPING
+from config import (
+    OPENAI_API_KEY, PLANT_IDENTIFICATION_PROMPT, LEGACY_STATE_MAPPING,
+    VISION_MODEL_DEFAULT, AI_PREVIEW_USER_IDS, AI_PREVIEW_VISION_MODEL,
+)
 from utils.image_utils import optimize_image_for_analysis
 from utils.formatters import format_plant_analysis
 from utils.season_utils import get_current_season
@@ -358,6 +361,16 @@ def _extract_not_a_plant_subject(raw_analysis: str) -> str | None:
     return None
 
 
+def _vision_params(model_name: str) -> dict:
+    """Параметры запроса распознавания для модели. Семейство gpt-4o — как
+    раньше. Новые модели (gpt-5.x, gpt-6.x) не принимают temperature, отличную
+    от стандартной, и max_tokens — для них max_completion_tokens с запасом:
+    в него входят и токены рассуждения."""
+    if model_name.startswith("gpt-4"):
+        return {"max_tokens": 1500, "temperature": 0.2}
+    return {"max_completion_tokens": 4000}
+
+
 async def analyze_with_openai_advanced(image_data: bytes, user_question: str = None,
                                         previous_state: str = None,
                                         user_id: int = None,
@@ -412,24 +425,37 @@ async def analyze_with_openai_advanced(image_data: bytes, user_question: str = N
                 f"Ответь на него в поле СОВЕТ, но ВЕСЬ остальной шаблон всё равно заполни полностью."
             )
 
-        model_name = "gpt-4o"
-        t_start = time.monotonic()
+        messages = [
+            {"role": "system", "content": "Вы - профессиональный ботаник-диагност с 30-летним опытом. Используйте только 5 статусов: healthy, flowering, growing, needs_care, dormancy."},
+            {"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {
+                    "url": f"data:image/jpeg;base64,{base64_image}",
+                    "detail": "high"
+                }}
+            ]}
+        ]
 
-        response = await openai_client.chat.completions.create(
-            model=model_name,
-            messages=[
-                {"role": "system", "content": "Вы - профессиональный ботаник-диагност с 30-летним опытом. Используйте только 5 статусов: healthy, flowering, growing, needs_care, dormancy."},
-                {"role": "user", "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {
-                        "url": f"data:image/jpeg;base64,{base64_image}",
-                        "detail": "high"
-                    }}
-                ]}
-            ],
-            max_tokens=1500,
-            temperature=0.2
-        )
+        model_name = VISION_MODEL_DEFAULT
+        if user_id in AI_PREVIEW_USER_IDS and AI_PREVIEW_VISION_MODEL:
+            model_name = AI_PREVIEW_VISION_MODEL
+
+        t_start = time.monotonic()
+        try:
+            response = await openai_client.chat.completions.create(
+                model=model_name, messages=messages, **_vision_params(model_name)
+            )
+        except Exception as model_error:
+            if model_name == VISION_MODEL_DEFAULT:
+                raise
+            # Новая модель на проверке не ответила (имя, параметры, сбой) —
+            # тестер получит распознавание прежней моделью, а не ошибку.
+            logger.warning(f"⚠️ {model_name} не ответила, распознаём {VISION_MODEL_DEFAULT}: {model_error}")
+            model_name = VISION_MODEL_DEFAULT
+            t_start = time.monotonic()
+            response = await openai_client.chat.completions.create(
+                model=model_name, messages=messages, **_vision_params(model_name)
+            )
 
         latency_ms = int((time.monotonic() - t_start) * 1000)
 
