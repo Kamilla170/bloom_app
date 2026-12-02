@@ -15,7 +15,7 @@ from api.schemas import (
     PlanInfo, UsageStats, SuccessResponse, RegisterDeviceRequest,
 )
 from api.services.storage_service import get_photo_url, delete_user_photos
-from services.subscription_service import get_user_plan, get_usage_stats
+from services.subscription_service import get_user_plan, get_usage_stats, check_limit
 
 logger = logging.getLogger(__name__)
 
@@ -284,6 +284,9 @@ async def get_subscription(user_id: int = Depends(get_current_user)):
 async def get_usage(user_id: int = Depends(get_current_user)):
     """Статистика использования"""
     stats = await get_usage_stats(user_id)
+    # Те же правила, что при самом распознавании (check_limit): бесплатный с
+    # растением в коллекции, исчерпанный лимит, исключение для админов.
+    analyses_allowed, analyses_block = await check_limit(user_id, "analyses")
     return UsageStats(
         plan=stats["plan"],
         plants_count=stats["plants_count"],
@@ -292,6 +295,7 @@ async def get_usage(user_id: int = Depends(get_current_user)):
         analyses_limit=str(stats["analyses_limit"]),
         questions_used=stats["questions_used"],
         questions_limit=str(stats["questions_limit"]),
+        analyses_block=None if analyses_allowed else analyses_block,
     )
 
 

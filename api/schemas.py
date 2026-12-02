@@ -284,6 +284,11 @@ class UsageStats(BaseModel):
     analyses_limit: str = "1"
     questions_used: int = 0
     questions_limit: str = "1"
+    # Можно ли сейчас распознавать фото. None — можно; иначе тот же detail,
+    # что /plants/analyze и обновление фото вернут с 403 (code, limit_type,
+    # message, limit, resets_at). Приложение показывает экран подписки ДО
+    # съёмки, а не после. Старые версии поле не читают.
+    analyses_block: Optional[dict] = None
 
 
 class SubscriptionPlan(BaseModel):
