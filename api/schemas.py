@@ -262,6 +262,40 @@ class QuestionResponse(BaseModel):
     error: Optional[str] = None
 
 
+# === УХОД И СОХРАНЁННЫЕ СОВЕТЫ ===
+
+class CareRow(BaseModel):
+    key: str  # watering | light | temperature | humidity | feeding | repotting
+    title: str
+    short: Optional[str] = None
+    full: str
+
+
+class SavedTipOut(BaseModel):
+    id: int
+    qa_id: int
+    kind: str  # qa | photo
+    title: str
+    answer: str
+    answered_at: datetime
+    created_at: datetime
+
+
+class CareResponse(BaseModel):
+    analyzed_at: Optional[datetime] = None
+    rows: List[CareRow] = Field(default_factory=list)
+    tips: List[SavedTipOut] = Field(default_factory=list)
+    tips_limit: int
+
+
+# Предел INTEGER в Postgres: номер больше — 422 от FastAPI, а не 500 от asyncpg.
+PG_INT_MAX = 2_147_483_647
+
+
+class SaveTipRequest(BaseModel):
+    qa_id: int = Field(gt=0, le=PG_INT_MAX)
+
+
 # === SUBSCRIPTION ===
 
 class PlanInfo(BaseModel):
