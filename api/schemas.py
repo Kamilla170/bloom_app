@@ -260,6 +260,9 @@ class QuestionResponse(BaseModel):
     model: Optional[str] = None
     plant_name: Optional[str] = None
     error: Optional[str] = None
+    # id строки чата: по нему ответ сохраняют в советы. None — ответ не
+    # сохранён в чат (отказ «не о растениях») или запись не удалась.
+    message_id: Optional[int] = None
 
 
 # === УХОД И СОХРАНЁННЫЕ СОВЕТЫ ===
