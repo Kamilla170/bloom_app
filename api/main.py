@@ -132,6 +132,13 @@ async def run_app_migrations():
             "ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS last_reminder_sent DATE"
         )
         logger.info("✅ Миграция: user_settings.last_reminder_sent")
+
+        # --- Сохранённые советы (блок «Уход» в карточке растения) ---
+        # Без try: если таблицу создать не удалось, лучше узнать об этом на
+        # старте, чем молча ломать удаление аккаунтов (таблица — в их списке).
+        from services.saved_tips_service import ensure_saved_tips_table
+        await ensure_saved_tips_table(conn)
+        logger.info("✅ Миграция: plant_saved_tips")
 # === Lifecycle ===
 @asynccontextmanager
 async def lifespan(app: FastAPI):
