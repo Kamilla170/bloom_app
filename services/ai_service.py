@@ -59,10 +59,15 @@ ALLOWED_STATES = {'healthy', 'flowering', 'growing', 'needs_care', 'dormancy'}
 OFFTOPIC_REFUSAL_PHRASE = "Я отвечаю только на вопросы о растениях"
 
 
-def _normalize_state(state_text: str) -> str:
-    """Нормализация статуса с учётом старых значений и алиасов"""
+def _recognize_state(state_text: str) -> str | None:
+    """Статус из ответа ИИ с учётом старых значений и алиасов или None, если
+    распознать не удалось («неизвестно», «-», непонятная формулировка).
+
+    None отличает «ИИ не назвал состояние» от «здоровое»: у уже заведённого
+    растения первое ничего не должно менять, а раньше оба давали 'healthy'.
+    """
     if not state_text:
-        return 'healthy'
+        return None
 
     state_text = state_text.strip().lower()
 
@@ -84,13 +89,37 @@ def _normalize_state(state_text: str) -> str:
     if 'стресс' in state_text or 'болезн' in state_text or 'проблем' in state_text or 'адаптац' in state_text:
         return 'needs_care'
 
-    return 'healthy'
+    # Ниже — только формулировки, которые правила выше пропускают. Порядок
+    # важен: «нездоровое» содержит «здоров», а «здоровое, обычный уход» — «уход».
+    bare = state_text.strip(' *_[]()«»"\'.,;:!?').replace('needs care', 'needs_care')
+    first_word = re.match(r'[a-z_]+', bare)
+    first_word = first_word.group(0) if first_word else ''
+    # Статус с оформлением или пояснением: «**needs_care**», «flowering (бутоны)»
+    if first_word in ALLOWED_STATES:
+        return first_word
+    if first_word in LEGACY_STATE_MAPPING:
+        return LEGACY_STATE_MAPPING[first_word]
+    if re.search(r'поко[яе]', state_text):
+        return 'dormancy'
+    if 'нездоров' in state_text:
+        return 'needs_care'
+    if 'здоров' in state_text:
+        return 'healthy'
+    if 'уход' in state_text or 'внимани' in state_text:
+        return 'needs_care'
+
+    return None
 
 
 def extract_plant_state_from_analysis(raw_analysis: str) -> dict:
-    """Извлечь информацию о состоянии и подкормке из анализа AI"""
+    """Извлечь информацию о состоянии и подкормке из анализа AI.
+
+    state_stated — назвал ли ИИ состояние сам. Иначе current_state — значение
+    по умолчанию, и у уже заведённого растения его менять нельзя.
+    """
     state_info = {
         'current_state': 'healthy',
+        'state_stated': False,
         'state_reason': '',
         'recommendations': '',
         'fertilizing_enabled': False,
@@ -107,7 +136,9 @@ def extract_plant_state_from_analysis(raw_analysis: str) -> dict:
 
         if line.startswith("ТЕКУЩЕЕ_СОСТОЯНИЕ:"):
             state_text = line.replace("ТЕКУЩЕЕ_СОСТОЯНИЕ:", "").strip()
-            state_info['current_state'] = _normalize_state(state_text)
+            recognized = _recognize_state(state_text)
+            state_info['current_state'] = recognized or 'healthy'
+            state_info['state_stated'] = recognized is not None
 
         elif line.startswith("ПРИЧИНА_СОСТОЯНИЯ:"):
             state_info['state_reason'] = line.replace("ПРИЧИНА_СОСТОЯНИЯ:", "").strip()
@@ -212,9 +243,15 @@ def extract_care_cards(raw_analysis: str) -> dict:
 
 
 def extract_watering_info(analysis_text: str) -> dict:
-    """Извлечь информацию о поливе"""
+    """Извлечь информацию о поливе.
+
+    interval_stated — назвал ли ИИ интервал сам (число в допустимых пределах).
+    Иначе interval_days — значение по умолчанию: новому растению оно годится,
+    а интервал уже заведённого растения им перезаписывать нельзя.
+    """
     watering_info = {
         "interval_days": 7,
+        "interval_stated": False,
         "personal_recommendations": "",
         "current_state": "",
         "needs_adjustment": False
@@ -234,6 +271,7 @@ def extract_watering_info(analysis_text: str) -> dict:
                     interval = int(numbers[0])
                     if 2 <= interval <= 28:
                         watering_info["interval_days"] = interval
+                        watering_info["interval_stated"] = True
                 except:
                     pass
 
@@ -340,6 +378,22 @@ def format_recommendations_text(raw_analysis: str) -> str:
             parts.append(f"**{label}.** {value}")
 
     return "\n\n".join(parts)
+
+
+# Показывается человеку как есть: в карточке — плашкой, в чате — ответом ИИ.
+UNREADABLE_PHOTO_TEXT = (
+    "Не получилось разобрать фото. Сфотографируйте растение целиком "
+    "при дневном свете и попробуйте ещё раз."
+)
+
+# Поля, по которым сервер меняет растение: название, состояние, интервал полива.
+_TEMPLATE_KEYS = ("НАЗВАНИЕ_РУС:", "РАСТЕНИЕ:", "ТЕКУЩЕЕ_СОСТОЯНИЕ:", "ПОЛИВ_ИНТЕРВАЛ:")
+
+
+def _has_analysis_template(raw_analysis: str) -> bool:
+    """Есть ли в ответе хоть одно поле разбора — по тем же правилам, по которым
+    его читают extract_*: строка начинается с ключа."""
+    return any(line.strip().startswith(_TEMPLATE_KEYS) for line in raw_analysis.split('\n'))
 
 
 def _extract_not_a_plant_subject(raw_analysis: str) -> str | None:
@@ -491,6 +545,21 @@ async def analyze_with_openai_advanced(image_data: bytes, user_question: str = N
                 ),
             }
 
+        # Текст без единого поля разбора: ИИ не смог разобрать снимок (обычно
+        # просит переснять). Это неудачный разбор, а не успех: иначе извлечение
+        # подставило бы значения по умолчанию — полив раз в 7 дней и «здоровое»
+        # состояние — и они легли бы в карточку растения как совет ИИ.
+        # Пустой ответ сюда не попадает: это сбой модели, а не плохой снимок.
+        if raw_analysis and raw_analysis.strip() and not _has_analysis_template(raw_analysis):
+            logger.warning(
+                f"⚠️ Ответ без шаблона разбора (len={len(raw_analysis)}): {raw_analysis[:500]!r}"
+            )
+            return {
+                "success": False,
+                "error_code": "unreadable_photo",
+                "error": UNREADABLE_PHOTO_TEXT,
+            }
+
         if not raw_analysis or len(raw_analysis) < 100:
             logger.warning(
                 f"⚠️ Короткий/пустой ответ OpenAI (len={len(raw_analysis or '')}, "
@@ -536,6 +605,7 @@ async def analyze_with_openai_advanced(image_data: bytes, user_question: str = N
             "source": "openai_advanced",
             "state_info": state_info,
             "watering_interval": watering_info["interval_days"],
+            "watering_interval_stated": watering_info["interval_stated"],
             "recommendations": recommendations,
             "season_data": season_data
         }
@@ -562,8 +632,9 @@ async def analyze_plant_image(image_data: bytes, user_question: str = None,
         user_id=user_id, plant_id=plant_id,
     )
 
-    # Прокидываем "не растение" как есть, чтобы роутер мог корректно обработать
-    if not result.get("success") and result.get("error_code") == "not_a_plant":
+    # Отказ от самого фото («не растение», «не разобрать») прокидываем как есть:
+    # по error_code роутер решает, что показать человеку.
+    if not result.get("success") and result.get("error_code"):
         return result
 
     if result["success"]:

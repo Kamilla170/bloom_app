@@ -186,6 +186,12 @@ async def get_plant(plant_id: int, user_id: int = Depends(get_current_user)):
     return _plant_to_detail(plant)
 
 
+# Разбор отказался от самого фото: на нём не растение, или ИИ не смог его
+# разобрать. Тогда лимит не списываем, фото в хранилище не грузим, растение
+# не трогаем, а человеку показываем текст из error.
+_PHOTO_REJECTED = ("not_a_plant", "unreadable_photo")
+
+
 @router.post("/analyze", response_model=AnalysisResponse)
 @limiter.limit("20/minute")
 async def analyze_photo(
@@ -206,8 +212,8 @@ async def analyze_photo(
 
     result = await analyze_plant_image(image_bytes, user_id=user_id)
 
-    # На фото не растение — лимит не списываем, фото в хранилище не грузим
-    if not result.get("success") and result.get("error_code") == "not_a_plant":
+    # Отказ от самого фото — лимит не списываем, фото в хранилище не грузим
+    if not result.get("success") and result.get("error_code") in _PHOTO_REJECTED:
         raise HTTPException(status_code=400, detail=result["error"])
 
     if not result["success"]:
@@ -477,7 +483,7 @@ async def _process_photo_update(
     Общий код для /photo и /chat-photo: лимит, анализ, апдейт состояния, plant_photos.
     Возвращает: (analyze_result, photo_url, update_result, newly_unlocked).
 
-    Если на фото не растение — возвращает (analyze_result, None, None, []).
+    Если разбор отказался от фото (_PHOTO_REJECTED) — возвращает (analyze_result, None, None, []).
     Лимит не списывается, фото в хранилище не грузится, карточка растения не трогается.
     Решение что делать дальше принимает вызывающий эндпоинт.
     """
@@ -503,8 +509,8 @@ async def _process_photo_update(
         plant_id=plant_id,
     )
 
-    # На фото не растение — выходим до любых сайд-эффектов.
-    if not result.get("success") and result.get("error_code") == "not_a_plant":
+    # Отказ от самого фото — выходим до любых сайд-эффектов.
+    if not result.get("success") and result.get("error_code") in _PHOTO_REJECTED:
         return result, None, None, []
 
     if not result["success"]:
@@ -519,7 +525,9 @@ async def _process_photo_update(
         raise HTTPException(status_code=500, detail="Ошибка загрузки фото")
 
     state_info = result.get("state_info", {})
-    new_interval = result.get("watering_interval")
+    # Интервала ИИ не назвал — в watering_interval значение по умолчанию (7),
+    # и настройку растения оно перезаписывать не должно: передаём None.
+    new_interval = result.get("watering_interval") if result.get("watering_interval_stated") else None
 
     update_result = await update_plant_state_from_photo(
         plant_id=plant_id,
@@ -567,8 +575,8 @@ async def update_plant_photo(
         message_type="auto_analysis",
     )
 
-    # На фото не растение — карточку не трогаем, возвращаем понятную 400.
-    if not analyze_result.get("success") and analyze_result.get("error_code") == "not_a_plant":
+    # Отказ от самого фото — карточку не трогаем, возвращаем понятную 400.
+    if not analyze_result.get("success") and analyze_result.get("error_code") in _PHOTO_REJECTED:
         raise HTTPException(status_code=400, detail=analyze_result["error"])
 
     db = await get_db()
@@ -601,9 +609,9 @@ async def send_chat_photo(
 
     achievements_out = _to_achievement_list(newly_unlocked)
 
-    # На фото не растение — пишем в чат сообщение от ИИ с отказом
+    # Отказ от самого фото — пишем в чат сообщение от ИИ с отказом
     # и возвращаем его. Карточку растения не трогаем, лимит не списан.
-    if not analyze_result.get("success") and analyze_result.get("error_code") == "not_a_plant":
+    if not analyze_result.get("success") and analyze_result.get("error_code") in _PHOTO_REJECTED:
         refusal_text = analyze_result["error"]
 
         try:

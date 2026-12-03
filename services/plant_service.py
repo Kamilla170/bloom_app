@@ -204,7 +204,13 @@ async def update_plant_state_from_photo(plant_id: int, user_id: int,
             return {"success": False, "error": "Растение не найдено"}
 
         previous_state = plant.get('current_state', 'healthy')
-        new_state = state_info.get('current_state', 'healthy')
+        # Состояния ИИ не назвал — в current_state значение по умолчанию
+        # («здоровое»), и растение с проблемой молча стало бы здоровым.
+        # state_info без флага (собранный не разбором) применяем как раньше.
+        if state_info.get('state_stated', True):
+            new_state = state_info.get('current_state', 'healthy')
+        else:
+            new_state = previous_state
         state_reason = state_info.get('state_reason', 'Анализ AI')
         state_changed = (new_state != previous_state)
 
