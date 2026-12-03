@@ -74,6 +74,36 @@ OUT_OF_RANGE = """НАЗВАНИЕ_РУС: Фикус Бенджамина
 СВЕТ: яркий рассеянный
 СОВЕТ: зимой поливайте реже"""
 
+# Шаблон есть, но вместо состояния и интервала — заглушки: ИИ не смог их
+# определить по снимку.
+PLACEHOLDERS = """РАСТЕНИЕ: Не удалось определить
+НАЗВАНИЕ_РУС: неизвестно
+ТЕКУЩЕЕ_СОСТОЯНИЕ: неизвестно
+ПОЛИВ_ИНТЕРВАЛ: неизвестно
+СВЕТ: -
+СОВЕТ: сфотографируйте растение при дневном свете"""
+
+# Значение ТЕКУЩЕЕ_СОСТОЯНИЕ -> (состояние, назвал ли его ИИ).
+STATE_CASES = {
+    "healthy": ("healthy", True),
+    "needs_care": ("needs_care", True),
+    "неизвестно": ("healthy", False),
+    "-": ("healthy", False),
+    "N/A": ("healthy", False),
+    "не удалось определить по фото": ("healthy", False),
+    "**needs_care**": ("needs_care", True),
+    "healthy.": ("healthy", True),
+    "flowering (бутоны)": ("flowering", True),
+    "needs care": ("needs_care", True),
+    "здоровое": ("healthy", True),
+    "нездоровое": ("needs_care", True),
+    "здоровое, обычный уход": ("healthy", True),
+    "нуждается в уходе": ("needs_care", True),
+    "стресс после пересадки": ("needs_care", True),
+    "active_growth": ("growing", True),
+    "период покоя": ("dormancy", True),
+}
+
 reply = {"text": PROSE}
 
 
@@ -115,6 +145,12 @@ def photo():
     Image.effect_noise((300, 300), 60).convert("RGB").save(buf, "JPEG")
     return {"photo": ("p.jpg", buf.getvalue(), "image/jpeg")}
 
+
+print("— Состояние из разбора —")
+for value, expected in STATE_CASES.items():
+    info = ai.extract_plant_state_from_analysis(f"РАСТЕНИЕ: Фикус\nТЕКУЩЕЕ_СОСТОЯНИЕ: {value}")
+    got = (info["current_state"], info.get("state_stated"))
+    check(f"«{value}» -> {expected[0]}, {'назван' if expected[1] else 'не назван'}", got == expected, str(got))
 
 with TestClient(app) as client:
     def q(method, sql, *a):
@@ -180,6 +216,9 @@ with TestClient(app) as client:
           r.status_code == 200 and j.get("answer") == UNREADABLE, f"{r.status_code} {r.text[:150]}")
     check("чат: в ответе нет чужого вопроса и фото",
           j.get("question") == "" and j.get("photo_url") is None, f"{j.get('question')!r} {j.get('photo_url')!r}")
+    # can_save_tip появится вместе с сохранёнными советами; до них поля нет.
+    check("чат: такое сообщение нельзя сохранить в советы",
+          j.get("can_save_tip") in (None, False), repr(j.get("can_save_tip")))
     after = state(p)
     check("чат: записано одно сообщение ИИ с этим текстом",
           after["chat"] == before["chat"] + 1
@@ -225,6 +264,15 @@ with TestClient(app) as client:
     after = state(p)
     check("интервал вне диапазона не применяется, состояние — от ИИ",
           r.status_code == 200 and after["watering_interval"] == 12 and after["current_state"] == "dormancy",
+          f"{r.status_code} {after}")
+
+    p = plant()
+    before = state(p)
+    r = send(f"/plants/{p}/photo", PLACEHOLDERS)
+    after = state(p)
+    check("заглушки вместо состояния и интервала: состояние и интервал прежние",
+          r.status_code == 200 and after["current_state"] == "needs_care"
+          and after["watering_interval"] == 12 and after["next_watering_date"] == before["next_watering_date"],
           f"{r.status_code} {after}")
 
     print("— Обычный разбор работает как раньше —")

@@ -59,10 +59,15 @@ ALLOWED_STATES = {'healthy', 'flowering', 'growing', 'needs_care', 'dormancy'}
 OFFTOPIC_REFUSAL_PHRASE = "Я отвечаю только на вопросы о растениях"
 
 
-def _normalize_state(state_text: str) -> str:
-    """Нормализация статуса с учётом старых значений и алиасов"""
+def _recognize_state(state_text: str) -> str | None:
+    """Статус из ответа ИИ с учётом старых значений и алиасов или None, если
+    распознать не удалось («неизвестно», «-», непонятная формулировка).
+
+    None отличает «ИИ не назвал состояние» от «здоровое»: у уже заведённого
+    растения первое ничего не должно менять, а раньше оба давали 'healthy'.
+    """
     if not state_text:
-        return 'healthy'
+        return None
 
     state_text = state_text.strip().lower()
 
@@ -84,7 +89,26 @@ def _normalize_state(state_text: str) -> str:
     if 'стресс' in state_text or 'болезн' in state_text or 'проблем' in state_text or 'адаптац' in state_text:
         return 'needs_care'
 
-    return 'healthy'
+    # Ниже — только формулировки, которые правила выше пропускают. Порядок
+    # важен: «нездоровое» содержит «здоров», а «здоровое, обычный уход» — «уход».
+    bare = state_text.strip(' *_[]()«»"\'.,;:!?').replace('needs care', 'needs_care')
+    first_word = re.match(r'[a-z_]+', bare)
+    first_word = first_word.group(0) if first_word else ''
+    # Статус с оформлением или пояснением: «**needs_care**», «flowering (бутоны)»
+    if first_word in ALLOWED_STATES:
+        return first_word
+    if first_word in LEGACY_STATE_MAPPING:
+        return LEGACY_STATE_MAPPING[first_word]
+    if re.search(r'поко[яе]', state_text):
+        return 'dormancy'
+    if 'нездоров' in state_text:
+        return 'needs_care'
+    if 'здоров' in state_text:
+        return 'healthy'
+    if 'уход' in state_text or 'внимани' in state_text:
+        return 'needs_care'
+
+    return None
 
 
 def extract_plant_state_from_analysis(raw_analysis: str) -> dict:
@@ -112,8 +136,9 @@ def extract_plant_state_from_analysis(raw_analysis: str) -> dict:
 
         if line.startswith("ТЕКУЩЕЕ_СОСТОЯНИЕ:"):
             state_text = line.replace("ТЕКУЩЕЕ_СОСТОЯНИЕ:", "").strip()
-            state_info['current_state'] = _normalize_state(state_text)
-            state_info['state_stated'] = bool(state_text)
+            recognized = _recognize_state(state_text)
+            state_info['current_state'] = recognized or 'healthy'
+            state_info['state_stated'] = recognized is not None
 
         elif line.startswith("ПРИЧИНА_СОСТОЯНИЯ:"):
             state_info['state_reason'] = line.replace("ПРИЧИНА_СОСТОЯНИЯ:", "").strip()
