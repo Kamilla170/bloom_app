@@ -18,7 +18,7 @@ async def _post_chat_auto_message(
     photo_url: str,
     answer_text: str,
     message_type: str,
-) -> None:
+) -> int | None:
     """
     Записать системное сообщение от ИИ в plant_qa_history.
     Используется при добавлении растения и при обновлении фото.
@@ -26,12 +26,15 @@ async def _post_chat_auto_message(
     message_type:
         'auto_analysis' - первоначальный анализ или обновление фото из карточки
         'user_photo' - фото отправлено пользователем в чате (анализ ответ)
+
+    Возвращает id записанной строки или None (текста нет или запись не
+    удалась — это не должно валить основной сценарий).
     """
     try:
         if not answer_text or not answer_text.strip():
-            return
+            return None
         db = await get_db()
-        await db.save_qa_interaction(
+        return await db.save_qa_interaction(
             plant_id=plant_id,
             user_id=user_id,
             question="",
@@ -42,8 +45,8 @@ async def _post_chat_auto_message(
             },
         )
     except Exception as e:
-        # Не должно валить core-флоу
         logger.warning(f"⚠️ Не удалось записать авто-сообщение в чат: {e}", exc_info=True)
+        return None
 
 
 async def save_analyzed_plant(user_id: int, analysis_data: dict, last_watered: datetime = None) -> dict:
@@ -301,8 +304,9 @@ async def update_plant_state_from_photo(plant_id: int, user_id: int,
 
         # Пишем сообщение в чат растения с анализом
         recommendations_text = format_recommendations_text(raw_analysis)
+        chat_message_id = None
         if recommendations_text:
-            await _post_chat_auto_message(
+            chat_message_id = await _post_chat_auto_message(
                 plant_id=plant_id,
                 user_id=user_id,
                 photo_url=photo_file_id,
@@ -317,6 +321,8 @@ async def update_plant_state_from_photo(plant_id: int, user_id: int,
             "new_state": new_state,
             "plant_name": plant['display_name'],
             "recommendations": recommendations_text,
+            # id сообщения в чате — None, если оно не записалось
+            "chat_message_id": chat_message_id,
         }
 
     except Exception as e:
