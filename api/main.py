@@ -132,6 +132,13 @@ async def run_app_migrations():
             "ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS last_reminder_sent DATE"
         )
         logger.info("✅ Миграция: user_settings.last_reminder_sent")
+
+        # --- Сохранённые советы (блок «Уход» в карточке растения) ---
+        # Без try: если таблицу создать не удалось, лучше узнать об этом на
+        # старте, чем молча ломать удаление аккаунтов (таблица — в их списке).
+        from services.saved_tips_service import ensure_saved_tips_table
+        await ensure_saved_tips_table(conn)
+        logger.info("✅ Миграция: plant_saved_tips")
 # === Lifecycle ===
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -192,6 +199,7 @@ async def security_headers(request: Request, call_next):
 # === Роутеры ===
 from api.auth.router import router as auth_router
 from api.plants.router import router as plants_router
+from api.plants.care_router import router as care_router
 from api.ai.router import router as ai_router
 from api.users.router import router as users_router
 from api.payments.router import router as payments_router
@@ -203,6 +211,7 @@ from api.legal import router as legal_router
 from api.admin.router import router as admin_router
 app.include_router(auth_router)
 app.include_router(plants_router)
+app.include_router(care_router)
 app.include_router(ai_router)
 app.include_router(users_router)
 app.include_router(payments_router)

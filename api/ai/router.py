@@ -17,6 +17,8 @@ from plant_memory import get_plant_context, save_interaction
 from database import get_db
 from api.services.storage_service import get_photo_url
 from api.rate_limit import limiter
+from services.care_service import saveable_kind
+from services.saved_tips_service import saved_tip_ids
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,10 @@ class ChatMessageOut(BaseModel):
     plant_name: Optional[str] = None
     photo_url: Optional[str] = None
     message_type: str = "qa"  # qa | auto_analysis | user_photo
+    # Можно ли сохранить ответ в советы растения и id уже сохранённого совета.
+    # Наличие полей говорит приложению, что сервер умеет советы.
+    can_save_tip: bool = False
+    saved_tip_id: Optional[int] = None
 
 
 class ChatHistoryResponse(BaseModel):
@@ -81,6 +87,9 @@ def _qa_row_to_message(qa: dict, plant_name: Optional[str] = None) -> Optional[C
             plant_name=plant_name,
             photo_url=photo_url,
             message_type=msg_type,
+            can_save_tip=saveable_kind(
+                qa.get("plant_id"), qa.get("question_text"), qa.get("answer_text"), ctx
+            ) is not None,
         )
     except Exception as e:
         logger.error(f"Ошибка форматирования сообщения: {e}")
@@ -134,6 +143,11 @@ async def get_plant_chat_history(
         msg = _qa_row_to_message(qa, plant_name=plant_name)
         if msg:
             messages.append(msg)
+
+    # Какие ответы уже сохранены в советы: приложение рисует «Сохранено».
+    saved = await saved_tip_ids(plant_id, [m.id for m in messages if m.can_save_tip])
+    for m in messages:
+        m.saved_tip_id = saved.get(m.id)
 
     # Старые сверху
     messages.reverse()
@@ -201,7 +215,7 @@ async def ask_question(
     await increment_usage(user_id, "questions")
 
     if req.plant_id:
-        await save_interaction(
+        message_id = await save_interaction(
             req.plant_id, user_id, req.question, answer_text,
             context_used={
                 "type": "qa",
@@ -210,7 +224,7 @@ async def ask_question(
         )
     else:
         db = await get_db()
-        await db.save_qa_interaction(
+        message_id = await db.save_qa_interaction(
             plant_id=None,
             user_id=user_id,
             question=req.question,
@@ -223,4 +237,5 @@ async def ask_question(
         answer=answer_text,
         model=model_name,
         plant_name=plant_name,
+        message_id=message_id,
     )

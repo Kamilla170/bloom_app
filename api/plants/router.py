@@ -4,7 +4,7 @@
 
 import logging
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File, status
 from pydantic import BaseModel, Field
@@ -19,6 +19,7 @@ from api.schemas import (
     AchievementOut,
 )
 from services.ai_service import analyze_plant_image, format_recommendations_text
+from services.care_service import saveable_kind
 from services.plant_service import (
     save_analyzed_plant, get_user_plants_list,
     water_plant, delete_plant, rename_plant,
@@ -59,6 +60,11 @@ class ChatPhotoMessageOut(BaseModel):
     plant_name: Optional[str] = None
     photo_url: Optional[str] = None
     message_type: str = "user_photo"
+    # Как в ChatMessageOut истории: можно ли сохранить ответ в советы.
+    # saved_tip_id у свежего сообщения всегда None — поле говорит приложению,
+    # что сервер умеет советы.
+    can_save_tip: bool = False
+    saved_tip_id: Optional[int] = None
     newly_unlocked_achievements: List[AchievementOut] = Field(default_factory=list)
 
 
@@ -586,6 +592,27 @@ async def update_plant_photo(
     return detail
 
 
+async def _chat_row_meta(qa_id: int | None) -> tuple[str, bool]:
+    """
+    Время записанной строки чата (наивное UTC, как в истории) и можно ли
+    сохранить её в советы — по тому же правилу, что в истории чата. Строки
+    нет — текущее время UTC и False.
+    """
+    if qa_id:
+        db = await get_db()
+        async with db.pool.acquire() as conn:
+            row = await conn.fetchrow("""
+                SELECT plant_id, question_text, answer_text, context_used, question_date
+                FROM plant_qa_history WHERE id = $1
+            """, qa_id)
+        if row and row["question_date"]:
+            can_save = saveable_kind(
+                row["plant_id"], row["question_text"], row["answer_text"], row["context_used"]
+            ) is not None
+            return row["question_date"].isoformat(), can_save
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat(), False
+
+
 @router.post("/{plant_id}/chat-photo", response_model=ChatPhotoMessageOut)
 @limiter.limit("20/minute")
 async def send_chat_photo(
@@ -613,78 +640,43 @@ async def send_chat_photo(
     # и возвращаем его. Карточку растения не трогаем, лимит не списан.
     if not analyze_result.get("success") and analyze_result.get("error_code") in _PHOTO_REJECTED:
         refusal_text = analyze_result["error"]
-
-        try:
-            await _post_chat_auto_message(
-                plant_id=plant_id,
-                user_id=user_id,
-                photo_url=None,
-                answer_text=refusal_text,
-                message_type="user_photo",
-            )
-        except Exception as e:
-            logger.warning(f"⚠️ Не удалось записать сообщение-отказ в чат: {e}")
-
-        db = await get_db()
-        history = await db.get_plant_qa_history(plant_id, limit=1)
-        if history:
-            qa = history[0]
-            created = qa.get("question_date") or qa.get("created_at")
-            return ChatPhotoMessageOut(
-                id=qa.get("id", 0),
-                question="",
-                answer=qa.get("answer_text", refusal_text) or refusal_text,
-                created_at=created.isoformat() if created else datetime.now().isoformat(),
-                plant_id=plant_id,
-                plant_name=None,
-                photo_url=None,
-                message_type="user_photo",
-                newly_unlocked_achievements=achievements_out,
-            )
-
+        qa_id = await _post_chat_auto_message(
+            plant_id=plant_id,
+            user_id=user_id,
+            photo_url=None,
+            answer_text=refusal_text,
+            message_type="user_photo",
+        )
+        created_at, can_save = await _chat_row_meta(qa_id)
         return ChatPhotoMessageOut(
-            id=0,
+            id=qa_id or 0,
             question="",
             answer=refusal_text,
-            created_at=datetime.now().isoformat(),
+            created_at=created_at,
             plant_id=plant_id,
             plant_name=None,
             photo_url=None,
             message_type="user_photo",
+            can_save_tip=can_save,  # у отказа «не растение» всегда False
             newly_unlocked_achievements=achievements_out,
         )
 
-    # Достаём только что записанное сообщение из plant_qa_history
-    db = await get_db()
-    history = await db.get_plant_qa_history(plant_id, limit=1)
-
-    if not history:
-        # Не должно случаться, но fallback на собранное сообщение
-        recommendations = update_result.get("recommendations") or analyze_result.get("recommendations") or ""
-        return ChatPhotoMessageOut(
-            id=0,
-            question="",
-            answer=recommendations,
-            created_at=datetime.now().isoformat(),
-            plant_id=plant_id,
-            plant_name=update_result.get("plant_name"),
-            photo_url=photo_url,
-            message_type="user_photo",
-            newly_unlocked_achievements=achievements_out,
-        )
-
-    qa = history[0]
-    created = qa.get("question_date") or qa.get("created_at")
-
+    # id — из самой вставки, а не «последняя строка чата»: если вставка не
+    # случилась, последней была бы чужая, более старая строка, и в советы
+    # сохранился бы не тот ответ.
+    qa_id = update_result.get("chat_message_id")
+    answer = update_result.get("recommendations") or analyze_result.get("recommendations") or ""
+    created_at, can_save = await _chat_row_meta(qa_id)
     return ChatPhotoMessageOut(
-        id=qa.get("id", 0),
-        question=qa.get("question_text", "") or "",
-        answer=qa.get("answer_text", "") or "",
-        created_at=created.isoformat() if created else datetime.now().isoformat(),
+        id=qa_id or 0,
+        question="",
+        answer=answer,
+        created_at=created_at,
         plant_id=plant_id,
         plant_name=update_result.get("plant_name"),
         photo_url=photo_url,
         message_type="user_photo",
+        can_save_tip=can_save,
         newly_unlocked_achievements=achievements_out,
     )
 

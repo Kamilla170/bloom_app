@@ -478,14 +478,21 @@ async def get_plant_context(plant_id: int, user_id: int, focus: str = "general")
         logger.error(f"Ошибка получения контекста: {e}")
         return ""
 
-async def save_interaction(plant_id: int, user_id: int, question: str, answer: str, context_used: dict = None):
-    """Сохранить взаимодействие с растением"""
+async def save_interaction(plant_id: int, user_id: int, question: str, answer: str,
+                           context_used: dict = None) -> Optional[int]:
+    """
+    Сохранить вопрос-ответ о растении. Возвращает id строки чата (по нему
+    приложение сохраняет ответ в советы) или None, если записать не удалось:
+    ответ человеку важнее, поэтому ошибку не пробрасываем.
+    """
     try:
         # ИСПРАВЛЕНИЕ: Импорт внутри функции
         from database import get_db
-        
+
         db = await get_db()
-        await db.save_qa_interaction(plant_id, user_id, question, answer, context_used)
+        qa_id = await db.save_qa_interaction(plant_id, user_id, question, answer, context_used)
         memory_manager.clear_cache(user_id, plant_id)
+        return qa_id
     except Exception as e:
         logger.error(f"Ошибка сохранения взаимодействия: {e}")
+        return None
