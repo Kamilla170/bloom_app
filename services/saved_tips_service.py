@@ -63,27 +63,40 @@ async def plant_belongs_to(conn, plant_id: int, user_id: int) -> bool:
     ))
 
 
-async def get_latest_analysis(conn, plant_id: int) -> tuple:
+# Сколько последних разборов просматривать в поисках полей ухода. Предел —
+# чтобы не тянуть всю историю: она растёт с каждым фото. Если полей нет ни в
+# одном из них, берём исходный анализ растения.
+_ANALYSES_TO_SCAN = 20
+
+
+async def latest_care_rows(conn, plant_id: int) -> tuple:
     """
-    Текст последнего анализа и его дата.
+    Строки ухода из самого свежего анализа, в котором они есть, и дата этого
+    анализа. Строк нет нигде — ([], None).
 
     plants.analysis пишется только при добавлении растения, а «Обновить фото»
     и фото в чате кладут новый анализ в plant_state_history. Поэтому сначала —
-    свежая непустая строка истории, и только если её нет — исходный анализ.
+    история от свежих к старым, и только потом исходный анализ.
+
+    Разбор без полей ухода пропускаем: ИИ иногда отвечает на фото обычным
+    текстом (например, просит переснять размытый снимок), и из-за одного
+    такого ответа блок «Уход» не должен пустеть, пока в базе есть нормальный
+    анализ.
     """
-    row = await conn.fetchrow("""
+    history = await conn.fetch("""
         SELECT ai_analysis, change_date
         FROM plant_state_history
         WHERE plant_id = $1 AND ai_analysis IS NOT NULL AND btrim(ai_analysis) <> ''
         ORDER BY change_date DESC NULLS LAST, id DESC
-        LIMIT 1
-    """, plant_id)
-    if row:
-        return row["ai_analysis"], row["change_date"]
+        LIMIT $2
+    """, plant_id, _ANALYSES_TO_SCAN)
+    for row in history:
+        rows = parse_care_rows(row["ai_analysis"])
+        if rows:
+            return rows, row["change_date"]
     row = await conn.fetchrow("SELECT analysis, saved_date FROM plants WHERE id = $1", plant_id)
-    if row and (row["analysis"] or "").strip():
-        return row["analysis"], row["saved_date"]
-    return None, None
+    rows = parse_care_rows(row["analysis"]) if row else []
+    return (rows, row["saved_date"]) if rows else ([], None)
 
 
 _TIP_COLUMNS = "id, qa_id, kind, title, answer, answered_at, created_at"
@@ -105,11 +118,10 @@ async def get_care(user_id: int, plant_id: int) -> dict:
     async with db.pool.acquire() as conn:
         if not await plant_belongs_to(conn, plant_id, user_id):
             raise PlantNotFound()
-        raw, analyzed_at = await get_latest_analysis(conn, plant_id)
+        rows, analyzed_at = await latest_care_rows(conn, plant_id)
         tips = await list_tips(conn, plant_id)
-    rows = parse_care_rows(raw)
     return {
-        "analyzed_at": analyzed_at if rows else None,
+        "analyzed_at": analyzed_at,
         "rows": rows,
         "tips": tips,
         "tips_limit": TIPS_LIMIT,

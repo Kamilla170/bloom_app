@@ -93,6 +93,12 @@ ANALYSIS_UPDATE = """РАСТЕНИЕ: Фикус
 СОВЕТ: так держать"""
 
 
+# Ответ ИИ на фото без шаблона: такой текст считается успешным разбором
+# (длиннее 100 символов) и попадает в историю.
+ANALYSIS_NO_CARE = ("По этому фото сложно оценить растение: снимок получился размытым и тёмным. "
+                    "Сфотографируйте его при дневном свете, чтобы листья были в фокусе.")
+
+
 class Helpers:
     """SQL в той же петле событий, что и приложение (через портал TestClient)."""
 
@@ -131,6 +137,13 @@ class Helpers:
             VALUES ($1, $2, 'p', $3, 'regular', LOCALTIMESTAMP - interval '30 days')
             RETURNING id
         """, uid, analysis, name)
+
+    def history(self, plant_id, uid, analysis, age):
+        """Разбор в plant_state_history, сделанный age назад."""
+        self.ex("""
+            INSERT INTO plant_state_history (plant_id, user_id, new_state, ai_analysis, change_date)
+            VALUES ($1, $2, 'healthy', $3, LOCALTIMESTAMP - $4::interval)
+        """, plant_id, uid, analysis, age)
 
     def qa(self, plant_id, uid, question, answer, ctx, age=None):
         """Строка чата; age — насколько давно дан ответ (по умолчанию сейчас)."""
@@ -343,6 +356,23 @@ def section_care_tips(client, h):
     check("GET /care: без истории — исходный анализ и дата добавления растения",
           r.status_code == 200 and [x["key"] for x in r.json()["rows"]] == ["watering", "light"]
           and (r.json()["analyzed_at"] or "").startswith(h.day(30)), r.text[:200])
+    # Один ответ ИИ без полей ухода не должен опустошать блок, пока в базе
+    # есть нормальный анализ.
+    p5 = h.plant(1, ANALYSIS_OLD, "После размытого фото")
+    h.history(p5, 1, ANALYSIS_NEW, dt.timedelta(days=3))
+    h.history(p5, 1, ANALYSIS_NO_CARE, dt.timedelta(hours=2))
+    r = client.get(f"/plants/{p5}/care")
+    check("GET /care: свежий ответ без полей ухода не прячет строки прошлого анализа",
+          r.status_code == 200
+          and [x["key"] for x in r.json()["rows"]] == ["watering", "light", "temperature", "humidity", "feeding"]
+          and (r.json()["analyzed_at"] or "").startswith(h.day(3)), r.text[:300])
+    p6 = h.plant(1, ANALYSIS_OLD, "Только ответы без полей")
+    h.history(p6, 1, ANALYSIS_NO_CARE, dt.timedelta(hours=2))
+    r = client.get(f"/plants/{p6}/care")
+    check("GET /care: в истории нет полей ухода — исходный анализ и дата добавления",
+          r.status_code == 200 and [x["key"] for x in r.json()["rows"]] == ["watering", "light"]
+          and (r.json()["analyzed_at"] or "").startswith(h.day(30)), r.text[:300])
+
     r = client.get(f"/plants/{p3}/care")
     check("GET /care: чужое растение — 404 «Растение не найдено»",
           r.status_code == 404 and r.json().get("detail") == NOT_FOUND, r.text[:200])
